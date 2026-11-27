@@ -18,7 +18,7 @@ import urllib.request
 from collections.abc import Callable, Iterator
 from typing import Any
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 # Sent on every request: honest, names this SDK, its real version and the OS it runs on (never a browser string,
 # never the default Python-urllib agent, which the gateway's bot check may refuse).
 USER_AGENT = f"sentiogate-python/{VERSION} ({platform.system() or 'unknown'})"
@@ -187,6 +187,10 @@ class AutoRouterClient:
         hedge_delay_ms: int | None = None,  # deprecated no-op: ignored by the gateway
         cache: bool = False,
         cache_bypass: bool = False,
+        max_cost_usd: float | None = None,
+        max_latency_ms: int | None = None,
+        strict_cost: bool = False,
+        tool_search: str | bool | None = None,
         extra_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Send a chat completion request to the router.
@@ -217,6 +221,14 @@ class AutoRouterClient:
             payload["plugins"] = plugins
         if router_metadata:
             payload["router_metadata"] = True
+        if max_cost_usd is not None:
+            payload["max_cost_usd"] = max_cost_usd
+        if max_latency_ms is not None:
+            payload["max_latency_ms"] = max_latency_ms
+        if strict_cost:
+            payload["strict_cost"] = True
+        if tool_search is not None:
+            payload["tool_search"] = tool_search
         if extra_body:
             payload.update(extra_body)
 
@@ -302,6 +314,10 @@ class AutoRouterClient:
         constraints: dict[str, Any] | None = None,
         plugins: list[dict[str, Any]] | None = None,
         tier: str = "free",
+        max_cost_usd: float | None = None,
+        max_latency_ms: int | None = None,
+        strict_cost: bool = False,
+        tool_search: str | bool | None = None,
         extra_body: dict[str, Any] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream chat completion chunks (SSE) from the router.
@@ -327,6 +343,14 @@ class AutoRouterClient:
             payload["constraints"] = constraints
         if plugins is not None:
             payload["plugins"] = plugins
+        if max_cost_usd is not None:
+            payload["max_cost_usd"] = max_cost_usd
+        if max_latency_ms is not None:
+            payload["max_latency_ms"] = max_latency_ms
+        if strict_cost:
+            payload["strict_cost"] = True
+        if tool_search is not None:
+            payload["tool_search"] = tool_search
         if extra_body:
             payload.update(extra_body)
 
