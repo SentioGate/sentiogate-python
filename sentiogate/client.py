@@ -214,7 +214,8 @@ class AutoRouterClient:
         if difficulty is not None:
             payload["difficulty"] = difficulty
         if mode is not None:
-            payload["mode"] = mode
+            payload["mode"] = mode  # legacy field, ignored by current gateway
+            payload.setdefault("route_preference", mode)
         if constraints is not None:
             payload["constraints"] = constraints
         if plugins is not None:
@@ -289,6 +290,10 @@ class AutoRouterClient:
                 return err.response_body
             err.args = (f"Enqueue batch failed ({exc.code}): {err.response_body}",)
             raise err from None
+        except RouterClientError:
+            raise
+        except Exception as exc:
+            raise RouterClientError(f"Enqueue batch failed: {exc}") from exc
 
     def poll_batch(self, job_id: str) -> dict[str, Any]:
         """Poll status and output of an enqueued batch job."""
@@ -302,6 +307,10 @@ class AutoRouterClient:
             err = _http_error(exc, "Poll batch HTTP")
             err.args = (f"Poll batch failed ({exc.code}): {err.response_body}",)
             raise err from None
+        except RouterClientError:
+            raise
+        except Exception as exc:
+            raise RouterClientError(f"Poll batch failed: {exc}") from exc
 
     def stream_chat(
         self,
@@ -338,7 +347,8 @@ class AutoRouterClient:
         if difficulty is not None:
             payload["difficulty"] = difficulty
         if mode is not None:
-            payload["mode"] = mode
+            payload["mode"] = mode  # legacy field, ignored by current gateway
+            payload.setdefault("route_preference", mode)
         if constraints is not None:
             payload["constraints"] = constraints
         if plugins is not None:
@@ -376,6 +386,25 @@ class AutoRouterClient:
             break
         try:
             with resp_cm as resp:
+                ctype = ""
+                try:
+                    ctype = resp.headers.get("Content-Type", "") or ""
+                except Exception:
+                    pass
+                if getattr(resp, "status", 200) == 202 or (ctype and "text/event-stream" not in ctype.lower()):
+                    raw = resp.read().decode("utf-8")
+                    try:
+                        yield json.loads(raw)
+                    except json.JSONDecodeError:
+                        if raw.lstrip().startswith("data:"):
+                            for ln in raw.splitlines():
+                                ln = ln.strip()
+                                if ln.startswith("data:") and ln[5:].strip() not in ("", "[DONE]"):
+                                    try:
+                                        yield json.loads(ln[5:].strip())
+                                    except json.JSONDecodeError:
+                                        continue
+                    return
                 for line in resp:
                     decoded = line.decode("utf-8").strip()
                     if decoded.startswith("data:"):
@@ -394,24 +423,40 @@ class AutoRouterClient:
     def report_outcome(
         self,
         request_id: str,
-        signals: dict[str, bool],
+        signals: dict[str, bool] | None = None,
         provider: str | None = None,
         task_class: str | None = None,
+        model: str | None = None,
+        success: bool | None = None,
+        score: float | None = None,
+        latency_ms: int | None = None,
     ) -> dict[str, Any]:
-        """Compatibility only: the hosted gateway answers ``accepted: false``; nothing is stored or used for routing."""
+        """Report an outcome. The gateway requires ``model`` (legacy ``provider`` accepted) and a boolean
+        ``success`` (or numeric ``score``; legacy ``signals`` are folded into ``success``)."""
         url = f"{self.base_url}/v1/outcomes"
-        payload = {
-            "request_id": request_id,
-            "signals": signals,
-            "provider": provider,
-            "task_class": task_class,
-        }
+        if success is None and signals:
+            success = all(bool(v) for v in signals.values())
+        payload: dict[str, Any] = {"request_id": request_id, "model": model or provider}
+        if task_class is not None:
+            payload["task_class"] = task_class
+        if success is not None:
+            payload["success"] = bool(success)
+        if score is not None:
+            payload["score"] = score
+        if latency_ms is not None:
+            payload["latency_ms"] = latency_ms
+        if signals:
+            payload["signals"] = signals
+        if provider:
+            payload["provider"] = provider
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=self._headers(), method="POST")
 
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise _http_error(exc, "Outcome report HTTP") from None
         except Exception as exc:
             raise RouterClientError(f"Failed to report outcome: {exc}") from exc
 
@@ -559,8 +604,17 @@ class AutoRouterClient:
         except Exception as exc:
             raise RouterClientError(f"Failed to redeem license: {exc}") from exc
 
-    def get_user_license(self, user_id: str = "local") -> dict[str, Any]:
-        """Fetch active license voucher details for a user."""
+    def get_user_license(self, user_id: str | None = None) -> dict[str, Any]:
+        """Fetch active license voucher details (defaults to the signed-in user, resolved via /v1/auth/me)."""
+        if not user_id:
+            me_req = urllib.request.Request(f"{self.base_url}/v1/auth/me", headers=self._headers(), method="GET")
+            try:
+                with urllib.request.urlopen(me_req, timeout=self.timeout) as resp:
+                    user_id = (json.loads(resp.read().decode("utf-8")).get("user") or {}).get("id")
+            except Exception as exc:
+                raise RouterClientError(f"Failed to fetch user license: {exc}") from exc
+            if not user_id:
+                raise RouterClientError("Failed to fetch user license: could not resolve current user id")
         url = f"{self.base_url}/v1/licenses/user/{urllib.parse.quote(user_id, safe='')}"
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
