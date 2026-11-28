@@ -234,9 +234,9 @@ class AutoRouterClient:
 
         extra_headers: dict[str, str] = {}
         if router_metadata:
-            extra_headers["X-Router-Metadata"] = "enabled"
+            extra_headers["X-SentioGate-Metadata"] = "enabled"
         if cache_bypass:
-            extra_headers["X-Cache-Bypass"] = "true"
+            extra_headers["X-SentioGate-Cache"] = "bypass"
         if extra_body and (extra_body.get("allow_queue") or extra_body.get("allowQueue")):
             extra_headers["X-SentioGate-Allow-Queue"] = "true"
 
@@ -355,7 +355,10 @@ class AutoRouterClient:
             payload.update(extra_body)
 
         data = json.dumps(payload).encode("utf-8")
-        req_headers = self._headers({"Accept": "text/event-stream"})
+        extra_headers: dict[str, str] = {"Accept": "text/event-stream"}
+        if extra_body and (extra_body.get("allow_queue") or extra_body.get("allowQueue")):
+            extra_headers["X-SentioGate-Allow-Queue"] = "true"
+        req_headers = self._headers(extra_headers)
         req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
 
         attempt = 0
@@ -375,8 +378,8 @@ class AutoRouterClient:
             with resp_cm as resp:
                 for line in resp:
                     decoded = line.decode("utf-8").strip()
-                    if decoded.startswith("data: "):
-                        raw_data = decoded[6:].strip()
+                    if decoded.startswith("data:"):
+                        raw_data = decoded[5:].strip()
                         if raw_data == "[DONE]":
                             break
                         try:
