@@ -93,6 +93,20 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             AutoRouterClient().clear_cache("someone_else")
 
+    def test_m33_chat_sends_no_cache_field_unless_set(self):
+        bodies = []
+
+        def fake_urlopen(req, timeout=None):
+            bodies.append(json.loads(req.data.decode("utf-8")))
+            return _Resp({"choices": [{"message": {"content": "ok"}}]})
+
+        client = AutoRouterClient(base_url="https://api.test.com")
+        with mock.patch.object(urllib.request, "urlopen", fake_urlopen):
+            client.chat([{"role": "user", "content": "hi"}])
+            client.chat([{"role": "user", "content": "hi"}], cache=True)
+        self.assertNotIn("cache", bodies[0], "no default cache:false on the wire")
+        self.assertIs(bodies[1]["cache"], True)
+
     def test_chat_sends_auto_and_route_preference(self):
         sent = {}
 

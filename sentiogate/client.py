@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, Optional
 
 VERSION = "1.3.4"
 # Sent on every request: honest, names this SDK, its real version and the OS it runs on (never a browser string,
@@ -185,7 +185,7 @@ class AutoRouterClient:
         tier: str = "free",
         hedging_mode: str | None = None,  # deprecated no-op: ignored by the gateway
         hedge_delay_ms: int | None = None,  # deprecated no-op: ignored by the gateway
-        cache: bool = False,
+        cache: Optional[bool] = None,
         cache_bypass: bool = False,
         max_cost_usd: float | None = None,
         max_latency_ms: int | None = None,
@@ -205,8 +205,10 @@ class AutoRouterClient:
             "user_id": user_id,
             "provider_keys": provider_keys or {},
             "tier": tier,
-            "cache": cache,
         }
+        # M33: sent only when the caller sets it (an explicit False opts out of caching on the server).
+        if cache is not None:
+            payload["cache"] = cache
         if hedging_mode is not None:
             payload["hedging_mode"] = hedging_mode
         if hedge_delay_ms is not None:
