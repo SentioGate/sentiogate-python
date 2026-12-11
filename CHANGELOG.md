@@ -2,6 +2,11 @@
 
 > Renamed from `ai-auto-router-client`.
 
+## 1.3.5 (2026-12-11)
+
+Fixed:
+- Omit `cache` from `chat()` request payloads unless explicitly provided by the caller.
+
 ## 1.3.0 (2026-11-03)
 
 Breaking:
