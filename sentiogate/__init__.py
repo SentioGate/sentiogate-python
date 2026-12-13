@@ -19,6 +19,7 @@ __all__ = [
     "RETRYABLE_CODES",
     "USER_AGENT",
     "AutoRouterClient",
+    "VERSION",
     "RouterClientError",
     "parse_retry_after",
     "validate_base_url",

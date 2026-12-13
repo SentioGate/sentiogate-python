@@ -2,6 +2,38 @@
 
 > Renamed from `ai-auto-router-client`.
 
+## 1.4.0 (2026-12-13)
+
+Fixed:
+- `stream_chat()` raises `RouterClientError` for an error the gateway sends inside the stream
+  (`data: {"error": {...}}`, for example a watchdog stop). It used to yield the error as a chunk, so a truncated
+  answer looked like a normal end. The error carries `code`, `error_type`, the message and `status_code`
+  (the error's integer `status`, else 502).
+- Non-chat methods (`list_models()` through `get_user_license()`) keep `status_code`, `code`, `error_type` and
+  `retry_after` on HTTP errors, as `chat()` already did.
+- `validate_base_url()` strips one trailing `/v1`, so `base_url="https://api.sentiogate.dev/v1"` no longer calls
+  `/v1/v1/...`.
+- `parse_retry_after()` accepts only digits with an optional fraction as delta-seconds, as the JS SDK does. Signs,
+  exponents and `nan`/`inf` are no longer treated as seconds (`"-2"` returns `None`, was `0.0`).
+- `stream_chat()` raises `RouterClientError` for a cut-off chunked stream or a 2xx body that is neither JSON nor SSE.
+- A non-JSON 2xx answer to a non-streaming method raises with `status_code` and `response_body` set.
+- `stream_chat()` takes `allow_queue`, as `chat()` does.
+- README streaming example no longer raises `IndexError` on the final usage chunk (`choices: []`).
+- Docstrings no longer call outcomes and session compaction no-ops.
+
+Added:
+- `chat()` takes `self_heal` (`True`, `False`, `"escalate"` or a dict) and `allow_queue`.
+- `stream_chat()` takes `cache`, `cache_bypass`, `router_metadata` and `self_heal`, matching `chat()` and the JS
+  SDK. Each is sent only when set, so existing calls send the same request as before.
+- `VERSION` is listed in `sentiogate.__all__`.
+
+Changed:
+- `redeem_license()` defaults `user_id` to `"default_user"` (was `"local"`), as the JS SDK does.
+- Removed unreachable `202` handling in `chat()` and `enqueue_batch()`. urllib raises `HTTPError` only for
+  non-2xx responses, so a 202 is returned by the normal path.
+- CI tests Python 3.8 and 3.9 as well (on `ubuntu-22.04`). The publish job runs only for `v*` tags, not for a
+  manual run.
+
 ## 1.3.5 (2026-12-11)
 
 Fixed:

@@ -2,8 +2,8 @@
 
 Zero-inference-markup client for the SentioGate BYOK gateway.
 Supports sync and streaming chat completions, batch jobs, model listing, sessions, custom providers,
-and cache operations. Outcome reporting and session compaction are kept for compatibility only:
-the hosted gateway answers them with ``{"accepted": false, "status": "not_implemented"}`` and stores nothing.
+outcome reporting, session compaction and cache operations. The hosted gateway records outcomes and
+compacts sessions (storing an encrypted handoff summary, readable with ``get_session_handoff``).
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import email.utils
 import json
 import platform
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -18,7 +19,7 @@ import urllib.request
 from collections.abc import Callable, Iterator
 from typing import Any, Optional
 
-VERSION = "1.3.5"
+VERSION = "1.4.0"
 # Sent on every request: honest, names this SDK, its real version and the OS it runs on (never a browser string,
 # never the default Python-urllib agent, which the gateway's bot check may refuse).
 USER_AGENT = f"sentiogate-python/{VERSION} ({platform.system() or 'unknown'})"
@@ -27,16 +28,17 @@ USER_AGENT = f"sentiogate-python/{VERSION} ({platform.system() or 'unknown'})"
 # limit, upstream temporarily unavailable). Quota codes such as community_pool_exhausted or monthly_request_limit are not.
 RETRYABLE_CODES = frozenset({"upstream_rate_limited", "rate_limited", "upstream_circuit_open"})
 
+# Delta-seconds as the JS SDK reads them: digits with an optional fraction. Signs, exponents and nan/inf are rejected.
+_DELTA_SECONDS = re.compile(r"[0-9]+(\.[0-9]+)?")
+
 
 def parse_retry_after(value: str | None, now: float | None = None) -> float | None:
     """Retry-After header -> seconds (delta-seconds or HTTP-date), or None when absent / unparseable."""
     if value is None or not str(value).strip():
         return None
     v = str(value).strip()
-    try:
-        return max(0.0, float(v))
-    except ValueError:
-        pass
+    if _DELTA_SECONDS.fullmatch(v):
+        return float(v)
     try:
         when = email.utils.parsedate_to_datetime(v)
     except (TypeError, ValueError, IndexError):
@@ -99,6 +101,59 @@ def _http_error(exc: urllib.error.HTTPError, prefix: str) -> RouterClientError:
     )
 
 
+def _raise_if_stream_error(obj: Any) -> None:
+    """Raise for an error the gateway sent inside an SSE stream (``{"error": {...}}`` with no ``choices``).
+
+    The status is the error's first integer ``status`` or ``statusCode`` (bools ignored), otherwise 502.
+    """
+    if not isinstance(obj, dict) or "choices" in obj or not isinstance(obj.get("error"), dict):
+        return
+    err = obj["error"]
+    status = next(
+        (v for v in (err.get("status"), err.get("statusCode")) if isinstance(v, int) and not isinstance(v, bool)),
+        502,
+    )
+    message = err.get("message")
+    raise RouterClientError(
+        f"Router stream error: {message}" if isinstance(message, str) and message else "Router stream error",
+        status_code=status,
+        response_body=obj,
+        code=err.get("code"),
+        error_type=err.get("type"),
+    )
+
+
+def _read_json(resp: Any) -> Any:
+    """Parse a 2xx JSON body; if it is not JSON, raise with the status and body kept."""
+    raw = resp.read().decode("utf-8", errors="replace")
+    try:
+        return json.loads(raw)
+    except ValueError:
+        status = getattr(resp, "status", 200)
+        message = f"Router response is not JSON (HTTP {status})"
+        raise RouterClientError(message, status_code=status, response_body=raw) from None
+
+
+def _iter_lines(resp: Any) -> Iterator[bytes]:
+    """Lines via ``read1``: unlike ``readline``, it raises IncompleteRead when a chunked body is cut off.
+
+    A response without ``read1`` (an iterate-only object) falls back to plain iteration.
+    """
+    read1 = getattr(resp, "read1", None)
+    if read1 is None:
+        yield from resp
+        return
+    pending = b""
+    while True:
+        block = read1(65536)
+        if not block:
+            break
+        *lines, pending = (pending + block).split(b"\n")
+        yield from lines
+    if pending:
+        yield pending
+
+
 # Hosted SentioGate API. Host only: the client appends /v1/... itself.
 DEFAULT_BASE_URL = "https://api.sentiogate.dev"
 # Default request timeout (seconds): generous enough for long-running requests.
@@ -106,14 +161,43 @@ DEFAULT_TIMEOUT = 130.0
 
 
 def validate_base_url(url: str | None) -> str:
-    """Validates and normalizes client base_url to ensure safe protocol scheme."""
+    """Validates and normalizes client base_url to ensure safe protocol scheme.
+
+    The client appends ``/v1/...`` itself, so one trailing ``/v1`` is stripped:
+    ``https://api.sentiogate.dev/v1`` becomes ``https://api.sentiogate.dev``.
+    """
     target = (url or DEFAULT_BASE_URL).strip()
     parsed = urllib.parse.urlsplit(target)
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"Invalid base_url scheme '{parsed.scheme}'. Only 'http' and 'https' are allowed.")
     if not parsed.netloc:
         raise ValueError(f"Invalid base_url '{target}': missing host.")
-    return target.rstrip("/")
+    normalized = target.rstrip("/")
+    if normalized.lower().endswith("/v1"):
+        normalized = normalized[: -len("/v1")]
+    return normalized
+
+
+def _self_heal_wire(self_heal: Any) -> tuple[dict[str, Any], str | None]:
+    """``self_heal`` option -> (extra body fields, X-SentioGate-Self-Heal header value or None).
+
+    Mirrors the JS SDK: ``True`` -> ``on``, ``"escalate"`` -> ``escalate``, ``False`` -> ``off``, and a dict is sent
+    as the ``self_heal`` body field (header ``on``/``escalate`` unless ``enabled`` is False). ``None`` sends nothing.
+    """
+    if self_heal is None:
+        return {}, None
+    if self_heal is True:
+        return {}, "on"
+    if self_heal is False:
+        return {}, "off"
+    if self_heal == "escalate":
+        return {}, "escalate"
+    if isinstance(self_heal, dict):
+        header = None
+        if self_heal.get("enabled") is not False:
+            header = "escalate" if self_heal.get("escalate") else "on"
+        return {"self_heal": self_heal}, header
+    return {}, None
 
 
 class AutoRouterClient:
@@ -192,11 +276,15 @@ class AutoRouterClient:
         strict_cost: bool = False,
         tool_search: str | bool | None = None,
         extra_body: dict[str, Any] | None = None,
+        self_heal: bool | str | dict[str, Any] | None = None,
+        allow_queue: bool = False,
     ) -> dict[str, Any]:
         """Send a chat completion request to the router.
 
         ``hedging_mode`` and ``hedge_delay_ms`` are deprecated and ignored: providers are tried one at a
         time with fallback. They are still forwarded so existing callers keep working.
+
+        ``self_heal`` (``True``, ``False``, ``"escalate"`` or a dict) and ``allow_queue`` are sent only when set.
         """
         url = f"{self.base_url}/v1/chat/completions"
         payload: dict[str, Any] = {
@@ -234,14 +322,18 @@ class AutoRouterClient:
             payload["tool_search"] = tool_search
         if extra_body:
             payload.update(extra_body)
+        heal_body, heal_header = _self_heal_wire(self_heal)
+        payload.update(heal_body)
 
         extra_headers: dict[str, str] = {}
         if router_metadata:
             extra_headers["X-SentioGate-Metadata"] = "enabled"
         if cache_bypass:
             extra_headers["X-SentioGate-Cache"] = "bypass"
-        if extra_body and (extra_body.get("allow_queue") or extra_body.get("allowQueue")):
+        if allow_queue or (extra_body and (extra_body.get("allow_queue") or extra_body.get("allowQueue"))):
             extra_headers["X-SentioGate-Allow-Queue"] = "true"
+        if heal_header is not None:
+            extra_headers["X-SentioGate-Self-Heal"] = heal_header
 
         data = json.dumps(payload).encode("utf-8")
         req_headers = self._headers(extra_headers if extra_headers else None)
@@ -251,16 +343,14 @@ class AutoRouterClient:
         while True:
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    resp_bytes = resp.read()
-                    return json.loads(resp_bytes.decode("utf-8"))
+                    return _read_json(resp)
             except urllib.error.HTTPError as exc:
                 err = _http_error(exc, "Router HTTP")
-                if exc.code == 202 and isinstance(err.response_body, dict):
-                    return err.response_body
                 if self._should_retry(err, attempt):
                     attempt += 1
                     continue
                 raise err from None
+            except RouterClientError: raise
             except Exception as exc:
                 raise RouterClientError(f"Router request failed: {exc}") from exc
 
@@ -285,11 +375,9 @@ class AutoRouterClient:
         req = urllib.request.Request(url, data=data, headers=self._headers(), method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return _read_json(resp)
         except urllib.error.HTTPError as exc:
             err = _http_error(exc, "Enqueue batch HTTP")
-            if exc.code == 202 and isinstance(err.response_body, dict):
-                return err.response_body
             err.args = (f"Enqueue batch failed ({exc.code}): {err.response_body}",)
             raise err from None
         except RouterClientError:
@@ -304,7 +392,7 @@ class AutoRouterClient:
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return _read_json(resp)
         except urllib.error.HTTPError as exc:
             err = _http_error(exc, "Poll batch HTTP")
             err.args = (f"Poll batch failed ({exc.code}): {err.response_body}",)
@@ -330,12 +418,24 @@ class AutoRouterClient:
         strict_cost: bool = False,
         tool_search: str | bool | None = None,
         extra_body: dict[str, Any] | None = None,
+        cache: Optional[bool] = None,
+        cache_bypass: bool = False,
+        router_metadata: bool = False,
+        self_heal: bool | str | dict[str, Any] | None = None,
+        allow_queue: bool = False,
     ) -> Iterator[dict[str, Any]]:
         """Stream chat completion chunks (SSE) from the router.
 
         Errors (429 ``upstream_rate_limited`` with Retry-After, 403 ``community_pool_disabled_with_byok``, ...)
         arrive as an HTTP status before the first chunk and raise ``RouterClientError`` with ``code`` and
         ``retry_after``; ``max_retries`` applies only before any chunk has been yielded.
+
+        An error the gateway sends inside the stream (``data: {"error": {...}}``, for example a watchdog stop
+        or an upstream failure after the first byte) raises ``RouterClientError`` with ``code``, ``error_type``
+        and the message, instead of being yielded as a chunk.
+
+        ``cache``, ``cache_bypass``, ``router_metadata``, ``self_heal`` and ``allow_queue`` match ``chat()``. They are
+        sent only when set, so the defaults put nothing extra on the wire.
         """
         url = f"{self.base_url}/v1/chat/completions"
         payload: dict[str, Any] = {
@@ -346,6 +446,11 @@ class AutoRouterClient:
             "stream": True,
             "tier": tier,
         }
+        # Sent only when the caller sets it: an explicit False opts out of caching on the server.
+        if cache is not None:
+            payload["cache"] = cache
+        if router_metadata:
+            payload["router_metadata"] = True
         if difficulty is not None:
             payload["difficulty"] = difficulty
         if mode is not None:
@@ -365,11 +470,19 @@ class AutoRouterClient:
             payload["tool_search"] = tool_search
         if extra_body:
             payload.update(extra_body)
+        heal_body, heal_header = _self_heal_wire(self_heal)
+        payload.update(heal_body)
 
         data = json.dumps(payload).encode("utf-8")
         extra_headers: dict[str, str] = {"Accept": "text/event-stream"}
-        if extra_body and (extra_body.get("allow_queue") or extra_body.get("allowQueue")):
+        if router_metadata:
+            extra_headers["X-SentioGate-Metadata"] = "enabled"
+        if cache_bypass:
+            extra_headers["X-SentioGate-Cache"] = "bypass"
+        if allow_queue or (extra_body and (extra_body.get("allow_queue") or extra_body.get("allowQueue"))):
             extra_headers["X-SentioGate-Allow-Queue"] = "true"
+        if heal_header is not None:
+            extra_headers["X-SentioGate-Self-Heal"] = heal_header
         req_headers = self._headers(extra_headers)
         req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
 
@@ -394,7 +507,7 @@ class AutoRouterClient:
                 except Exception:
                     pass
                 if getattr(resp, "status", 200) == 202 or (ctype and "text/event-stream" not in ctype.lower()):
-                    raw = resp.read().decode("utf-8")
+                    raw = resp.read().decode("utf-8", errors="replace")
                     try:
                         yield json.loads(raw)
                     except json.JSONDecodeError:
@@ -403,20 +516,28 @@ class AutoRouterClient:
                                 ln = ln.strip()
                                 if ln.startswith("data:") and ln[5:].strip() not in ("", "[DONE]"):
                                     try:
-                                        yield json.loads(ln[5:].strip())
+                                        obj = json.loads(ln[5:].strip())
                                     except json.JSONDecodeError:
                                         continue
+                                    _raise_if_stream_error(obj)
+                                    yield obj
+                        else:
+                            status = getattr(resp, "status", 200)
+                            message = f"Router stream failed: the response body is not JSON (HTTP {status})"
+                            raise RouterClientError(message, status_code=status, response_body=raw) from None
                     return
-                for line in resp:
-                    decoded = line.decode("utf-8").strip()
+                for line in _iter_lines(resp):
+                    decoded = line.decode("utf-8", errors="replace").strip()
                     if decoded.startswith("data:"):
                         raw_data = decoded[5:].strip()
                         if raw_data == "[DONE]":
                             break
                         try:
-                            yield json.loads(raw_data)
+                            obj = json.loads(raw_data)
                         except json.JSONDecodeError:
                             continue
+                        _raise_if_stream_error(obj)
+                        yield obj
         except RouterClientError:
             raise
         except Exception as exc:
@@ -456,9 +577,10 @@ class AutoRouterClient:
 
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return _read_json(resp)
         except urllib.error.HTTPError as exc:
             raise _http_error(exc, "Outcome report HTTP") from None
+        except RouterClientError: raise
         except Exception as exc:
             raise RouterClientError(f"Failed to report outcome: {exc}") from exc
 
@@ -468,8 +590,11 @@ class AutoRouterClient:
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                data = _read_json(resp)
                 return data.get("data", [])
+        except urllib.error.HTTPError as exc:
+            raise _http_error(exc, "Failed to list models HTTP") from None
+        except RouterClientError: raise
         except Exception as exc:
             raise RouterClientError(f"Failed to list models: {exc}") from exc
 
@@ -479,8 +604,11 @@ class AutoRouterClient:
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                data = _read_json(resp)
                 return data.get("benchmarks", [])
+        except urllib.error.HTTPError as exc:
+            raise _http_error(exc, "Failed to fetch benchmarks HTTP") from None
+        except RouterClientError: raise
         except Exception as exc:
             raise RouterClientError(f"Failed to fetch benchmarks: {exc}") from exc
 
@@ -490,7 +618,10 @@ class AutoRouterClient:
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return _read_json(resp)
+        except urllib.error.HTTPError as exc:
+            raise _http_error(exc, "Failed to fetch session handoff HTTP") from None
+        except RouterClientError: raise
         except Exception as exc:
             raise RouterClientError(f"Failed to fetch session handoff: {exc}") from exc
 
@@ -500,14 +631,18 @@ class AutoRouterClient:
         messages: list[dict[str, Any]],
         user_id: str = "default_user",
     ) -> dict[str, Any]:
-        """Compatibility only: nothing is compacted or stored (answers ``accepted: false, compacted: false``)."""
+        """Compact a session on the server. The gateway stores an encrypted handoff summary for it;
+        read that back with ``get_session_handoff``."""
         url = f"{self.base_url}/v1/sessions/{urllib.parse.quote(session_id, safe='')}/compact"
         payload = {"messages": messages, "user_id": user_id}
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=self._headers(), method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return _read_json(resp)
+        except urllib.error.HTTPError as exc:
+            raise _http_error(exc, "Failed to compact session HTTP") from None
+        except RouterClientError: raise
         except Exception as exc:
             raise RouterClientError(f"Failed to compact session: {exc}") from exc
 
@@ -517,8 +652,11 @@ class AutoRouterClient:
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                data = _read_json(resp)
                 return data.get("data", [])
+        except urllib.error.HTTPError as exc:
+            raise _http_error(exc, "Failed to list custom providers HTTP") from None
+        except RouterClientError: raise
         except Exception as exc:
             raise RouterClientError(f"Failed to list custom providers: {exc}") from exc
 
@@ -549,7 +687,10 @@ class AutoRouterClient:
         req = urllib.request.Request(url, data=data, headers=self._headers(), method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return _read_json(resp)
+        except urllib.error.HTTPError as exc:
+            raise _http_error(exc, "Failed to register custom provider HTTP") from None
+        except RouterClientError: raise
         except Exception as exc:
             raise RouterClientError(f"Failed to register custom provider: {exc}") from exc
 
@@ -561,7 +702,10 @@ class AutoRouterClient:
         req = urllib.request.Request(url, headers=self._headers(), method="DELETE")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return _read_json(resp)
+        except urllib.error.HTTPError as exc:
+            raise _http_error(exc, "Failed to delete custom provider HTTP") from None
+        except RouterClientError: raise
         except Exception as exc:
             raise RouterClientError(f"Failed to delete custom provider: {exc}") from exc
 
@@ -571,7 +715,10 @@ class AutoRouterClient:
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return _read_json(resp)
+        except urllib.error.HTTPError as exc:
+            raise _http_error(exc, "Failed to fetch cache stats HTTP") from None
+        except RouterClientError: raise
         except Exception as exc:
             raise RouterClientError(f"Failed to fetch cache stats: {exc}") from exc
 
@@ -581,7 +728,10 @@ class AutoRouterClient:
         req = urllib.request.Request(url, headers=self._headers(), method="DELETE")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return _read_json(resp)
+        except urllib.error.HTTPError as exc:
+            raise _http_error(exc, "Failed to clear cache HTTP") from None
+        except RouterClientError: raise
         except Exception as exc:
             raise RouterClientError(f"Failed to clear cache: {exc}") from exc
 
@@ -591,18 +741,24 @@ class AutoRouterClient:
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return _read_json(resp)
+        except urllib.error.HTTPError as exc:
+            raise _http_error(exc, "Failed to fetch capacity pool HTTP") from None
+        except RouterClientError: raise
         except Exception as exc:
             raise RouterClientError(f"Failed to fetch capacity pool: {exc}") from exc
 
-    def redeem_license(self, code: str, user_id: str = "local") -> dict[str, Any]:
+    def redeem_license(self, code: str, user_id: str = "default_user") -> dict[str, Any]:
         """Redeem a license code for the signed-in account."""
         url = f"{self.base_url}/v1/licenses/redeem"
         data = json.dumps({"code": code, "user_id": user_id}).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=self._headers(), method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return _read_json(resp)
+        except urllib.error.HTTPError as exc:
+            raise _http_error(exc, "Failed to redeem license HTTP") from None
+        except RouterClientError: raise
         except Exception as exc:
             raise RouterClientError(f"Failed to redeem license: {exc}") from exc
 
@@ -612,7 +768,10 @@ class AutoRouterClient:
             me_req = urllib.request.Request(f"{self.base_url}/v1/auth/me", headers=self._headers(), method="GET")
             try:
                 with urllib.request.urlopen(me_req, timeout=self.timeout) as resp:
-                    user_id = (json.loads(resp.read().decode("utf-8")).get("user") or {}).get("id")
+                    user_id = (_read_json(resp).get("user") or {}).get("id")
+            except urllib.error.HTTPError as exc:
+                raise _http_error(exc, "Failed to fetch user license HTTP") from None
+            except RouterClientError: raise
             except Exception as exc:
                 raise RouterClientError(f"Failed to fetch user license: {exc}") from exc
             if not user_id:
@@ -621,6 +780,9 @@ class AutoRouterClient:
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return _read_json(resp)
+        except urllib.error.HTTPError as exc:
+            raise _http_error(exc, "Failed to fetch user license HTTP") from None
+        except RouterClientError: raise
         except Exception as exc:
             raise RouterClientError(f"Failed to fetch user license: {exc}") from exc

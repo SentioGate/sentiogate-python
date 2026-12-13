@@ -60,7 +60,7 @@ for chunk in client.stream_chat(
     messages=[{"role": "user", "content": "Write a binary search in Python."}],
     extra_body={"route_preference": "latency"},  # "cost" (default), "quality" or "latency"
 ):
-    delta = chunk.get("choices", [{}])[0].get("delta", {}).get("content", "")
+    delta = ((chunk.get("choices") or [{}])[0]).get("delta", {}).get("content", "")  # final usage chunk: choices []
     print(delta, end="", flush=True)
 print()
 ```
