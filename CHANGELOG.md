@@ -2,6 +2,11 @@
 
 > Renamed from `ai-auto-router-client`.
 
+## 1.4.1 (2026-12-17)
+
+Changed:
+- Code style and import cleanup to satisfy `ruff` lint checks across `sentiogate/` and `tests/` (no runtime behavior changes).
+
 ## 1.4.0 (2026-12-13)
 
 Fixed:

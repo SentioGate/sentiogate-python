@@ -10,7 +10,13 @@ import urllib.request
 from unittest import mock
 
 import sentiogate
-from sentiogate import AutoRouterClient, RouterClientError, VERSION, parse_retry_after, validate_base_url
+from sentiogate import (
+    VERSION,
+    AutoRouterClient,
+    RouterClientError,
+    parse_retry_after,
+    validate_base_url,
+)
 
 
 class _Resp:
@@ -193,9 +199,11 @@ class ClientTests(unittest.TestCase):
                 headers={"Retry-After": "5"},
             )
 
-        with mock.patch.object(urllib.request, "urlopen", fail_quota):
-            with self.assertRaises(RouterClientError) as ctx:
-                client.chat(messages=[{"role": "user", "content": "hi"}])
+        with (
+            mock.patch.object(urllib.request, "urlopen", fail_quota),
+            self.assertRaises(RouterClientError) as ctx,
+        ):
+            client.chat(messages=[{"role": "user", "content": "hi"}])
         self.assertFalse(ctx.exception.retryable)
         self.assertEqual(ctx.exception.code, "community_pool_exhausted")
 
@@ -355,10 +363,9 @@ class StreamErrorTests(unittest.TestCase):
     def test_stream_without_read1_falls_back_to_iteration(self):
         # F-2-1-3: an iterate-only response (no read1) must still yield its SSE chunks.
         class IterOnlyResp:
-            headers = {"Content-Type": "text/event-stream"}
-            status = 200
-
             def __init__(self, lines):
+                self.headers = {"Content-Type": "text/event-stream"}
+                self.status = 200
                 self._lines = lines
 
             def __iter__(self):
@@ -399,7 +406,7 @@ class StreamErrorTests(unittest.TestCase):
             ({"choices": [{"delta": {"content": "hi"}}]}, "hi"),
         ):
             ns = {"chunk": chunk}
-            exec(line, ns)
+            exec(line, ns)  # noqa: S102
             self.assertEqual(ns["delta"], expected)
 
 
@@ -593,9 +600,9 @@ class ApiSurfaceTests(unittest.TestCase):
 
     def test_version_is_exported_in_all(self):
         self.assertIn("VERSION", sentiogate.__all__)
-        ns = {}
-        exec("from sentiogate import *", ns)
-        self.assertEqual(ns["VERSION"], VERSION)
+        for name in sentiogate.__all__:
+            self.assertTrue(hasattr(sentiogate, name), f"missing exported symbol {name}")
+        self.assertEqual(sentiogate.VERSION, VERSION)
 
     def test_redeem_license_defaults_to_default_user(self):
         bodies = []

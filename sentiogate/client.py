@@ -9,6 +9,7 @@ compacts sessions (storing an encrypted handoff summary, readable with ``get_ses
 from __future__ import annotations
 
 import email.utils
+import http.client
 import json
 import platform
 import re
@@ -17,9 +18,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
-from typing import Any, Optional
+from typing import Any
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 # Sent on every request: honest, names this SDK, its real version and the OS it runs on (never a browser string,
 # never the default Python-urllib agent, which the gateway's bot check may refuse).
 USER_AGENT = f"sentiogate-python/{VERSION} ({platform.system() or 'unknown'})"
@@ -80,11 +81,11 @@ class RouterClientError(Exception):
 def _http_error(exc: urllib.error.HTTPError, prefix: str) -> RouterClientError:
     try:
         body_str = exc.read().decode("utf-8", errors="replace")
-    except Exception:
+    except (OSError, ValueError, http.client.HTTPException):
         body_str = ""
     try:
         parsed: Any = json.loads(body_str)
-    except Exception:
+    except ValueError:
         parsed = body_str
     err = parsed.get("error") if isinstance(parsed, dict) else None
     err = err if isinstance(err, dict) else {}
@@ -269,7 +270,7 @@ class AutoRouterClient:
         tier: str = "free",
         hedging_mode: str | None = None,  # deprecated no-op: ignored by the gateway
         hedge_delay_ms: int | None = None,  # deprecated no-op: ignored by the gateway
-        cache: Optional[bool] = None,
+        cache: bool | None = None,
         cache_bypass: bool = False,
         max_cost_usd: float | None = None,
         max_latency_ms: int | None = None,
@@ -418,7 +419,7 @@ class AutoRouterClient:
         strict_cost: bool = False,
         tool_search: str | bool | None = None,
         extra_body: dict[str, Any] | None = None,
-        cache: Optional[bool] = None,
+        cache: bool | None = None,
         cache_bypass: bool = False,
         router_metadata: bool = False,
         self_heal: bool | str | dict[str, Any] | None = None,
@@ -501,11 +502,8 @@ class AutoRouterClient:
             break
         try:
             with resp_cm as resp:
-                ctype = ""
-                try:
-                    ctype = resp.headers.get("Content-Type", "") or ""
-                except Exception:
-                    pass
+                resp_headers = getattr(resp, "headers", None)
+                ctype = (resp_headers.get("Content-Type", "") if resp_headers is not None else "") or ""
                 if getattr(resp, "status", 200) == 202 or (ctype and "text/event-stream" not in ctype.lower()):
                     raw = resp.read().decode("utf-8", errors="replace")
                     try:
